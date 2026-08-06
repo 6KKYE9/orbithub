@@ -1,0 +1,23 @@
+# 编译产物
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+cmd/orbithub/orbithub
+
+# 测试与覆盖率
+*.test
+*.out
+coverage.txt
+
+# 本地运行产生的文件
+data/
+*.local
+.env
+
+# 编辑器 & 系统
+.idea/
+.vscode/
+*.swp
+.DS_Store

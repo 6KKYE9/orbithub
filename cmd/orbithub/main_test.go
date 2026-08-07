@@ -6,13 +6,20 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 用真实路由表跑一条 put + get + list，验证从 HTTP 到 Vault 全链路通。
+// 注意 vault.put 已加 vault:write 关卡，这里用 admin 令牌通过。
 func TestVaultFlowEndToEnd(t *testing.T) {
 	bootstrap()
 
-	putBody := `{"key":"user:1","value":"alice"}`
+	adminToken, err := authSvc.Issue("tester", "admin", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("签发 admin 令牌失败: %v", err)
+	}
+
+	putBody := `{"key":"user:1","value":"alice","token":"` + adminToken + `"}`
 	putReq := httptest.NewRequest(http.MethodPost, "/api/vault.put", strings.NewReader(putBody))
 	putReq.Header.Set("Content-Type", "application/json")
 	putRec := httptest.NewRecorder()
@@ -49,8 +56,15 @@ func TestVaultFlowEndToEnd(t *testing.T) {
 	var listResp prismResponse
 	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
 	keys := listResp.Data.(map[string]any)["keys"].([]any)
-	if len(keys) != 1 {
-		t.Fatalf("list 期望 1 个键, 实际 %d", len(keys))
+	// 全局 box 被多个测试共享，这里只断言刚写入的 key 一定在列表里。
+	has := false
+	for _, k := range keys {
+		if k == "user:1" {
+			has = true
+		}
+	}
+	if !has {
+		t.Fatalf("list 结果里没找到刚写入的 user:1, 实际 keys=%v", keys)
 	}
 }
 

@@ -11,9 +11,14 @@ import (
 // Handler 是一条处理链上的单个环节。
 type Handler func(route string, payload map[string]any) (map[string]any, error)
 
+// Guard 是处理链执行前的关卡，返回 error 就直接拦下信号，
+// 连后面的 handlers 都不会跑。用来做鉴权、权限校验这类横切关注点。
+type Guard func(route string, payload map[string]any) error
+
 // Flow 表示一条信号对应的完整处理流。
 type Flow struct {
 	route    string
+	guards   []Guard
 	handlers []Handler
 }
 
@@ -40,12 +45,28 @@ func NewEngine(concurrency int) *Engine {
 func (e *Engine) Register(route string, hs ...Handler) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if f, ok := e.flows[route]; ok {
+		f.handlers = hs
+		return
+	}
 	e.flows[route] = &Flow{route: route, handlers: hs}
 }
 
-// Run 执行一条信号的处理链。handlers 按顺序串联，
-// 前一个的输出作为后一个的输入；任一环节报错就整体返回错误，
-// 由调用方决定要不要走兜底逻辑。
+// GuardRoute 给某条已注册路由追加前置关卡。同一个路由可以叠加多个关卡，
+// 按添加顺序依次执行，任一关卡拦下信号就整体返回错误。
+func (e *Engine) GuardRoute(route string, g Guard) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	f, ok := e.flows[route]
+	if !ok {
+		f = &Flow{route: route}
+		e.flows[route] = f
+	}
+	f.guards = append(f.guards, g)
+}
+
+// Run 执行一条信号的处理链。先过所有前置关卡，再按顺序串联 handlers，
+// 前一个的输出作为后一个的输入；任一环节报错就整体返回错误。
 func (e *Engine) Run(route string, payload map[string]any) (map[string]any, error) {
 	e.mu.RLock()
 	flow, ok := e.flows[route]
@@ -56,6 +77,12 @@ func (e *Engine) Run(route string, payload map[string]any) (map[string]any, erro
 
 	e.gate <- struct{}{}
 	defer func() { <-e.gate }()
+
+	for _, g := range flow.guards {
+		if err := g(route, payload); err != nil {
+			return nil, fmt.Errorf("%s 被关卡拦截: %w", route, err)
+		}
+	}
 
 	current := payload
 	for _, h := range flow.handlers {

@@ -82,21 +82,30 @@ OrbitHub 已启动，监听 :8080 ，已注册路由: [vault.put vault.get vault
 ### 最小可用示例
 
 ```bash
-# 写入一条记录
+# 1) 申请一张管理员令牌（演示用，预置的 admin 角色自带各项权限）
+TOKEN=$(curl -s -X POST http://127.0.0.1:8080/api/auth.issue \
+  -H 'Content-Type: application/json' \
+  -d '{"subject":"alice","role":"admin","ttl":7200}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+
+# 2) 带令牌写入一条记录（vault.put 要求 vault:write 权限）
 curl -X POST http://127.0.0.1:8080/api/vault.put \
   -H 'Content-Type: application/json' \
-  -d '{"key":"user:1","value":"alice"}'
+  -d "{\"key\":\"user:1\",\"value\":\"alice\",\"token\":\"$TOKEN\"}"
 
-# 读取它
+# 3) 读取它（读取免鉴权）
 curl -X POST http://127.0.0.1:8080/api/vault.get \
+  -H 'Content-Type: application/json' -d '{"key":"user:1"}'
+
+# 4) 写入一条配置，触发 config.changed 内部事件
+curl -X POST http://127.0.0.1:8080/api/config.set \
   -H 'Content-Type: application/json' \
-  -d '{"key":"user:1"}'
+  -d "{\"key\":\"feature_x\",\"value\":\"on\",\"token\":\"$TOKEN\"}"
 
-# 列出所有键
-curl -X POST http://127.0.0.1:8080/api/vault.list \
-  -H 'Content-Type: application/json' -d '{}'
+# 5) 查询审计留痕，确认刚才的操作都被记录了
+curl -X POST http://127.0.0.1:8080/api/audit.query \
+  -H 'Content-Type: application/json' -d "{\"token\":\"$TOKEN\",\"limit\":10}"
 
-# 心跳检查（运维探活）
+# 6) 心跳检查（运维探活）
 curl http://127.0.0.1:8080/healthz
 ```
 
@@ -111,7 +120,9 @@ curl http://127.0.0.1:8080/healthz
 }
 ```
 
-`code` 为 `0` 表示业务成功，非零是自定义错误类别；`trace` 是本次处理的发生时刻，方便做时序排查。
+`code` 为 `0` 表示业务成功，非零是自定义错误类别（如权限不足、令牌过期）；`trace` 是本次处理的发生时刻，方便做时序排查。
+
+> 权限模型演示：系统预置 `admin`（拥有全部权限）、`operator`（可读写存储与配置）、`guest`（仅免鉴权的读取）三类角色。想体验拦截效果，用 `role:"guest"` 签一张令牌去打 `vault.put`，会立刻收到权限不足的错误。
 
 ---
 
@@ -126,7 +137,7 @@ OrbitHub 把企业后台常见诉求拆成**可独立启用**的能力模块，�
    把 HTTP、定时器、外部消息统一收口。新增接入源时，业务处理链一行不改。
 
 3. **流控编排器（Flux Orchestrator）**
-   每条路由对应一条处理链，支持串联多个处理环节。引擎内置并发闸门，单条路由被打满不影响其他路由——天然适合多租户混跑。
+   每条路由对应一条处理链，支持串联多个处理环节。引擎内置并发闸门，单条路由被打满不影响其他路由——天然适合多租户混跑。处理链执行前还可挂**前置关卡（Guard）**，用于鉴权、权限这类横切校验。
 
 4. **链路追踪（Trace Spine）**
    每条信号携带 `trace` 时间戳与追踪 ID，跨层传递。出问题时不靠猜，直接按 trace 拉时间线。
@@ -136,6 +147,21 @@ OrbitHub 把企业后台常见诉求拆成**可独立启用**的能力模块，�
 
 6. **心跳与自检（Pulse）**
    `/healthz` 不仅返回存活，还顺带汇报当前已注册路由，运维一眼看清系统装载了哪些能力。
+
+7. **轻量鉴权（Auth Spine）**
+   基于 HMAC 自签 Token，不依赖任何外部认证服务。支持签发、校验、吊销；令牌内封入主体与角色，过期自动失效。
+
+8. **角色权限（RBAC）**
+   角色持有一组权限点，路由通过前置关卡声明"需要哪个权限点"。无令牌、令牌过期、权限不足三种情况都会在执行前被精准拦截。
+
+9. **审计留痕（Audit Trail）**
+   每条信号的处理结果（谁、什么时刻、对哪条路由、成没成）自动落入环形审计盒，可随时按主体或数量检索，事后追溯零成本。
+
+10. **配置中心（Config Hub）**
+    运行期可热的配置项存储。写入不仅落盘，还会向信号总线投一条 `config.changed` 事件，关心它的模块即时响应——这是"信号驱动"理念在内部协同上的直接体现。
+
+11. **内部队列（Inner Queue）**
+    把系统内部产生的事件也翻译成 Signal 投进同一条总线，让内部消息和外部请求走完全相同的处理链路，彻底消灭"两套写法"。
 
 ---
 
@@ -185,14 +211,20 @@ gofmt -l .
 ```
 orbithub/
 ├── cmd/
-│   └── orbithub/        # 程序入口，组装四层并暴露 HTTP 服务
+│   └── orbithub/        # 程序入口，组装各层并暴露 HTTP 服务
 │       ├── main.go
-│       └── main_test.go
+│       ├── main_test.go
+│       └── features_test.go
 ├── internal/
 │   ├── signal/          # 信号层：抽象与总线
-│   ├── flux/            # 流控层：路由编排与限流
+│   ├── flux/            # 流控层：路由编排、限流与前置关卡
 │   ├── vault/           # 可信存储层：Store 接口与内存实现
-│   └── prism/           # 呈现层：统一响应信封
+│   ├── prism/           # 呈现层：统一响应信封
+│   ├── auth/            # 鉴权层：HMAC 自签 Token 签发/校验/吊销
+│   ├── rbac/            # 权限层：角色与权限点模型
+│   ├── audit/           # 审计层：环形审计留痕
+│   ├── config/          # 配置层：运行期可热配置中心
+│   └── queue/           # 队列层：内部事件源，翻译成信号投进总线
 ├── pkg/
 │   └── kit/             # 零依赖通用助手
 ├── go.mod

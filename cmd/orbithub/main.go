@@ -269,7 +269,8 @@ func main() {
 	mux.HandleFunc("/healthz", httpHandler)
 
 	fmt.Printf("OrbitHub 已启动，监听 %s ，已注册路由: %v\n", addr, engine.Routes())
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	if err := srv.ListenAndServe(); err != nil {
 		fmt.Fprintf(os.Stderr, "服务退出: %v\n", err)
 		os.Exit(1)
 	}
